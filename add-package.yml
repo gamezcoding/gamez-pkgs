@@ -1,0 +1,89 @@
+# Adds "name:owner/repo" to README.md when someone opens an issue titled
+# "add-package: name:owner/repo". The repo itself must agree, in <name>.ezpkgc.
+name: add-package
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: write
+  issues: write
+jobs:
+  add:
+    if: startsWith(github.event.issue.title, 'add-package:')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check and add the package
+        env:
+          # untrusted text goes in through env, never into the script itself
+          TITLE: ${{ github.event.issue.title }}
+          ISSUE: ${{ github.event.issue.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, urllib.request
+
+          issue = os.environ["ISSUE"]
+          raw = os.environ.get("RAW_BASE", "https://raw.githubusercontent.com")
+          entry = re.compile(r"\s*([a-z][a-z0-9_-]{0,63}):(\S+)\s*\Z")
+
+          def run(*args):
+              return subprocess.run(args, check=True)
+
+          def finish(message):
+              run("gh", "issue", "close", issue, "--comment", message)
+              raise SystemExit(0)
+
+          title = re.fullmatch(
+              r"add-package: ([a-z][a-z0-9_-]{0,63}):([A-Za-z0-9][\w-]*/[\w.-]+)",
+              os.environ["TITLE"].strip(), re.ASCII)
+          if not title or title[2].split("/")[1] in (".", ".."):
+              finish("Not added: the title must look like add-package: name:owner/repo")
+          name, repo = title[1], title[2]
+
+          try:
+              with urllib.request.urlopen(f"{raw}/{repo}/HEAD/{name}.ezpkgc", timeout=20) as reply:
+                  config = reply.read(10000).decode("utf-8-sig")
+          except (OSError, UnicodeError):
+              finish(f"Not added: I couldn't read {name}.ezpkgc in {repo}. Is the repo public?")
+          fields = dict(line.strip().split(":", 1) for line in config.splitlines() if ":" in line)
+          if (fields.get("PKGName", "").strip() != name
+                  or fields.get("PKGGithubShortened", "").strip().lower() != repo.lower()):
+              finish("Not added: PKGName and PKGGithubShortened in your config must match the request")
+
+          run("git", "config", "user.name", "github-actions[bot]")
+          run("git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+          for attempt in range(5):  # retry if another request was added at the same moment
+              run("git", "pull", "--quiet", "--rebase")
+              try:
+                  with open("README.md", encoding="utf-8-sig") as handle:
+                      lines = handle.read().splitlines()
+              except FileNotFoundError:
+                  lines = ["```", "```"]
+              found = {}
+              spots = []
+              for number, line in enumerate(lines):
+                  match = entry.match(line)
+                  if match:
+                      spots.append(number)
+                      found.setdefault(match[1], match[2])
+              if name in found:
+                  if found[name].lower() == repo.lower():
+                      finish(f"{name} is already listed")
+                  finish(f"Not added: the name {name} is already taken by {found[name]}")
+              if spots:
+                  place = spots[-1] + 1
+              elif lines[-1:] == ["```"]:
+                  place = len(lines) - 1
+              else:
+                  place = len(lines)
+              lines.insert(place, f"{name}:{repo}")
+              with open("README.md", "w", encoding="utf-8") as handle:
+                  handle.write("\n".join(lines) + "\n")
+              run("git", "add", "README.md")
+              run("git", "commit", "--quiet", "-m", f"Add {name}")
+              if subprocess.run(["git", "push", "--quiet"]).returncode == 0:
+                  finish(f"Added {name}:{repo}. Install it with: gamez install {name}")
+              run("git", "reset", "--quiet", "--hard", "HEAD~1")
+          raise SystemExit("could not push")
+          PY
